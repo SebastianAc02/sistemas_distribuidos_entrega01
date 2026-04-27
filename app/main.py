@@ -1,0 +1,24 @@
+from contextlib import asynccontextmanager
+from collections.abc import AsyncGenerator
+
+from fastapi import FastAPI
+
+from app.db.base import engine
+from app.modules.auth.router import router as auth_router
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
+    async with engine.connect():
+        pass
+    yield
+
+
+app = FastAPI(title="GroupsApp", version="1.0.0", lifespan=lifespan)
+
+app.include_router(auth_router)
+
+
+@app.get("/healthz")
+async def healthz() -> dict[str, str]:
+    return {"status": "ok"}
