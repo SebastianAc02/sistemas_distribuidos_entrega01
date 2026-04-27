@@ -5,9 +5,12 @@ from pydantic import BaseModel, ConfigDict
 
 
 class MessageCreate(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
     scope_type: str  # group | channel | direct
     scope_id: str
     body: Optional[str] = None
+    attachment_ids: list[str] = []
 
 
 class MessageOut(BaseModel):
@@ -19,6 +22,7 @@ class MessageOut(BaseModel):
     scope_id: str
     body: Optional[str]
     created_at: datetime
+    attachments: list["AttachmentOut"] = []
 
 
 class ReceiptUpdate(BaseModel):
@@ -59,3 +63,15 @@ class DirectConversationOut(BaseModel):
     conversation_id: str
     created_at: datetime
     updated_at: datetime
+
+
+class AttachmentOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    attachment_id: str
+    original_filename: str
+    content_type: str
+    size_bytes: int
+    sha256: str
+    creator_id: str
+    created_at: datetime

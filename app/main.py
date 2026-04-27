@@ -3,7 +3,7 @@ from collections.abc import AsyncGenerator
 
 from fastapi import FastAPI
 
-from app.db.base import engine
+from app.db.base import Base, engine
 from app.modules.auth.router import router as auth_router
 from app.modules.groups.router import router as groups_router
 from app.modules.messaging.router import router as messaging_router
@@ -12,8 +12,8 @@ from app.modules.notifications.router import router as notifications_router
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
-    async with engine.connect():
-        pass
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
     yield
 
 

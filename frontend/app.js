@@ -250,7 +250,7 @@ function isImageAttachment(attachment) {
 }
 
 function renderAttachment(attachment) {
-  const url = attachmentContentUrl(attachment.id);
+  const url = attachmentContentUrl(attachment.attachment_id || attachment.id);
   const filename = attachment.original_filename;
   if (isImageAttachment(attachment)) {
     return `
@@ -664,16 +664,16 @@ function getNotificationContextLabel(notification) {
 
 // Change 3: renombrada de enqueueNotificationToast
 function queueNotificationToast(notification) {
-  const normalizedId = notificationIdValue(notification.id);
+  const normalizedId = notificationIdValue(notification.notification_id || notification.id);
   if (state.notificationToastTimers[normalizedId]) return;
 
   const item = document.createElement("article");
   item.className = "notification-item";
   item.dataset.notificationId = normalizedId;
   item.innerHTML = `
-    <strong>${escapeHtml(notification.title)}</strong>
+    <strong>Nueva notificación</strong>
     <small>${escapeHtml(getNotificationContextLabel(notification))}</small>
-    <p>${escapeHtml(notification.body)}</p>
+    <p>${escapeHtml(notification.scope_type || "")}</p>
     <time>${escapeHtml(formatDate(notification.created_at))}</time>
   `;
 
@@ -806,11 +806,7 @@ function renderGroupDetails() {
                     .map((member) => {
                       const profile = state.usersById[member.user_id];
                       const label = profile?.display_name || member.user_id;
-                      const removeButton = isAdmin
-                        ? `<button type="button" class="btn btn-ghost btn-channel-remove" data-channel-id="${escapeHtml(
-                            channel.id
-                          )}" data-channel-remove-user="${escapeHtml(member.user_id)}">Quitar</button>`
-                        : "";
+                      const removeButton = "";
                       return `
                         <span class="channel-member-chip">
                           @${escapeHtml(label)}
@@ -820,18 +816,7 @@ function renderGroupDetails() {
                     })
                     .join("")
                 : '<span class="member-empty">Sin miembros asignados.</span>';
-              const addForm = isAdmin
-                ? `
-                  <form class="channel-add-member-form" data-channel-add-form="${escapeHtml(
-                    channel.id
-                  )}">
-                    <input data-channel-add-input="${escapeHtml(
-                      channel.id
-                    )}" placeholder="Añadir usuario al canal" />
-                    <button type="submit" class="btn btn-ghost">Añadir</button>
-                  </form>
-                `
-                : "";
+              const addForm = "";
               return `
                 <article class="channel-row">
                   <div class="channel-row-head">
@@ -1059,56 +1044,72 @@ async function lookupUser(userId) {
 async function fetchDirectInbox() {
   if (!isAuthenticated()) return;
 
-  // el backend identifica al usuario por JWT, no necesita user_id en query
-  const data = await request(apiUrl("/direct-conversations"));
+  const [convsData, reqsData] = await Promise.all([
+    request(apiUrl("/direct-conversations")).catch(() => []),
+    request(apiUrl("/direct-conversations/requests")).catch(() => []),
+  ]);
 
-  const items = Array.isArray(data.items) ? data.items : [];
-  const peerLookups = Array.from(
-    new Set(
-      items
-        .map((conversation) => conversation.peer_user_id)
-        .filter((userId) => userId)
-    )
-  );
+  // accepted conversations
+  const convs = Array.isArray(convsData) ? convsData : (Array.isArray(convsData.items) ? convsData.items : []);
+  // pending requests (both sent and received)
+  const reqs = Array.isArray(reqsData) ? reqsData : [];
 
-  await Promise.allSettled(peerLookups.map((userId) => fetchUserProfile(userId)));
-
-  state.directConversations = items.map((conversation) => ({
-    key: conversationKey("direct", conversation.scope_id),
+  const acceptedItems = convs.map((c) => ({
+    key: conversationKey("direct", c.conversation_id),
     scope_type: "direct",
-    scope_id: conversation.scope_id,
-    peer_user_id: conversation.peer_user_id,
-    title: state.usersById[conversation.peer_user_id]?.display_name || conversation.peer_user_id,
-    subtitle: `@${conversation.peer_user_id}`,
-    preview:
-      conversation.last_message?.body ||
-      attachmentLabel(conversation.last_message) ||
-      "Todavía no hay mensajes.",
-    last_message: conversation.last_message || null,
-    unread_count: conversation.unread_count || 0,
-    updated_at: conversation.updated_at,
-    request_status: conversation.request_status || "accepted",
-    requester_user_id: conversation.requester_user_id || null,
-    can_send: conversation.can_send !== false,
+    scope_id: c.conversation_id,
+    peer_user_id: c.peer_user_id || null,
+    title: c.peer_user_id || c.conversation_id,
+    subtitle: "Chat directo",
+    preview: "Sin mensajes aún.",
+    last_message: null,
+    unread_count: 0,
+    updated_at: c.updated_at,
+    request_status: "accepted",
+    requester_user_id: null,
+    can_send: true,
   }));
+
+  const pendingItems = reqs
+    .filter((r) => r.status === "pending")
+    .map((r) => {
+      const peerId = r.requester_id === state.user?.user_id ? r.recipient_id : r.requester_id;
+      return {
+        key: conversationKey("direct", r.request_id),
+        scope_type: "direct",
+        scope_id: r.request_id,
+        peer_user_id: peerId,
+        title: peerId,
+        subtitle: r.requester_id === state.user?.user_id ? "Solicitud enviada" : "Solicitud recibida",
+        preview: "Sin mensajes aún.",
+        last_message: null,
+        unread_count: 0,
+        updated_at: r.created_at,
+        request_status: "pending",
+        requester_user_id: r.requester_id,
+        can_send: false,
+      };
+    });
+
+  state.directConversations = [...acceptedItems, ...pendingItems];
 }
 
 async function fetchNotifications() {
   if (!isAuthenticated()) return;
 
   const data = await request(apiUrl("/notifications?limit=50"));
-  state.notifications = Array.isArray(data.items) ? data.items : [];
+  state.notifications = Array.isArray(data.notifications) ? data.notifications : (Array.isArray(data.items) ? data.items : (Array.isArray(data) ? data : []));
   state.unreadNotificationCount = data.unread_count || 0;
   const unreadNotifications = state.notifications.filter((item) => !item.is_read);
 
   if (!state.notificationsInitialized) {
     for (const notification of unreadNotifications) {
-      state.notificationSeenIds[notificationIdValue(notification.id)] = true;
+      state.notificationSeenIds[notificationIdValue(notification.notification_id || notification.id)] = true;
     }
     state.notificationsInitialized = true;
   } else {
     for (const notification of unreadNotifications) {
-      const notificationId = notificationIdValue(notification.id);
+      const notificationId = notificationIdValue(notification.notification_id || notification.id);
       if (!state.notificationSeenIds[notificationId]) {
         state.notificationSeenIds[notificationId] = true;
         queueNotificationToast(notification);
@@ -1124,26 +1125,23 @@ async function fetchGroupMembers(groupId) {
 }
 
 async function loadGroupDetails(groupId) {
-  const detail = await request(apiUrl(`/groups/${groupId}`));
-  const members = Array.isArray(detail.members) ? detail.members : [];
-  const channels = Array.isArray(detail.channels) ? detail.channels : [];
-  state.groupMembersByGroup[groupId] = members;
-  state.groupChannelsByGroup[groupId] = channels;
+  const [detail, members, channels] = await Promise.all([
+    request(apiUrl(`/groups/${groupId}`)),
+    request(apiUrl(`/groups/${groupId}/members`)).catch(() => []),
+    request(apiUrl(`/groups/${groupId}/channels`)).catch(() => []),
+  ]);
+  const memberList = Array.isArray(members) ? members : [];
+  const channelList = Array.isArray(channels) ? channels : [];
+  state.groupMembersByGroup[groupId] = memberList;
+  state.groupChannelsByGroup[groupId] = channelList;
   await Promise.allSettled(
-    [
-      ...members.map((member) => member.user_id),
-      ...channels.flatMap((channel) =>
-        Array.isArray(channel.members)
-          ? channel.members.map((member) => member.user_id)
-          : []
-      ),
-    ].map((userId) => fetchUserProfile(userId))
+    memberList.map((m) => m.user_id).map((userId) => fetchUserProfile(userId))
   );
-  return detail;
+  return { ...detail, members: memberList, channels: channelList };
 }
 
 function getGroupPreview(group) {
-  const key = conversationKey("group", group.id);
+  const key = conversationKey("group", group.group_id || group.id);
   const cachedMessages = state.messagesByConversation[key] || [];
   const lastMessage = cachedMessages[cachedMessages.length - 1];
   return (
@@ -1154,7 +1152,7 @@ function getGroupPreview(group) {
 }
 
 function getChannelPreview(channel) {
-  const key = conversationKey("channel", channel.id);
+  const key = conversationKey("channel", channel.channel_id || channel.id);
   const cachedMessages = state.messagesByConversation[key] || [];
   const lastMessage = cachedMessages[cachedMessages.length - 1];
   return (
@@ -1165,14 +1163,14 @@ function getChannelPreview(channel) {
 }
 
 function getGroupUpdatedAt(group) {
-  const key = conversationKey("group", group.id);
+  const key = conversationKey("group", group.group_id || group.id);
   const cachedMessages = state.messagesByConversation[key] || [];
   const lastMessage = cachedMessages[cachedMessages.length - 1];
   return lastMessage?.created_at || group.created_at;
 }
 
 function getChannelUpdatedAt(channel) {
-  const key = conversationKey("channel", channel.id);
+  const key = conversationKey("channel", channel.channel_id || channel.id);
   const cachedMessages = state.messagesByConversation[key] || [];
   const lastMessage = cachedMessages[cachedMessages.length - 1];
   return lastMessage?.created_at || channel.created_at;
@@ -1181,50 +1179,51 @@ function getChannelUpdatedAt(channel) {
 async function fetchGroups() {
   if (!isAuthenticated()) return;
 
-  const data = await request(apiUrl("/groups/"));
+  const data = await request(apiUrl("/groups"));
   const groups = Array.isArray(data) ? data : [];
 
   state.groupConversations = await Promise.all(
     groups.map(async (group) => {
-      const existingMembers = state.groupMembersByGroup[group.id];
-      const existingChannels = state.groupChannelsByGroup[group.id];
+      const gid = group.group_id || group.id;
+      const existingMembers = state.groupMembersByGroup[gid];
+      const existingChannels = state.groupChannelsByGroup[gid];
       let members = Array.isArray(existingMembers) ? existingMembers : [];
       let channels = Array.isArray(existingChannels) ? existingChannels : [];
       if (!Array.isArray(existingMembers) || !Array.isArray(existingChannels)) {
-        const detail = await loadGroupDetails(group.id).catch(() => null);
+        const detail = await loadGroupDetails(gid).catch(() => null);
         members = Array.isArray(detail?.members) ? detail.members : members;
         channels = Array.isArray(detail?.channels) ? detail.channels : channels;
       }
 
       return {
-        key: conversationKey("group", group.id),
+        key: conversationKey("group", gid),
         scope_type: "group",
-        scope_id: group.id,
+        scope_id: gid,
         title: group.name,
         subtitle: group.description || "Grupo",
         preview: getGroupPreview(group),
-        unread_count: getUnreadNotificationsForScope("group", group.id).length,
+        unread_count: getUnreadNotificationsForScope("group", gid).length,
         member_count: Array.isArray(members) ? members.length : 0,
         updated_at: getGroupUpdatedAt(group),
         channels: channels
-          .filter((channel) =>
-            (channel.members || []).some((member) => member.user_id === state.user.user_id)
-          )
           .sort((left, right) => left.name.localeCompare(right.name))
-          .map((channel) => ({
-            key: conversationKey("channel", channel.id),
-            scope_type: "channel",
-            scope_id: channel.id,
-            group_id: group.id,
-            group_title: group.name,
-            title: channel.name,
-            subtitle: group.name,
-            preview: getChannelPreview(channel),
-            unread_count: getUnreadNotificationsForScope("channel", channel.id).length,
-            member_count: Array.isArray(channel.members) ? channel.members.length : 0,
-            members: Array.isArray(channel.members) ? channel.members : [],
-            updated_at: getChannelUpdatedAt(channel),
-          })),
+          .map((channel) => {
+            const cid = channel.channel_id || channel.id;
+            return {
+              key: conversationKey("channel", cid),
+              scope_type: "channel",
+              scope_id: cid,
+              group_id: gid,
+              group_title: group.name,
+              title: channel.name,
+              subtitle: group.name,
+              preview: getChannelPreview(channel),
+              unread_count: getUnreadNotificationsForScope("channel", cid).length,
+              member_count: 0,
+              members: [],
+              updated_at: getChannelUpdatedAt(channel),
+            };
+          }),
       };
     })
   );
@@ -1278,17 +1277,19 @@ async function openDirectConversation(userId) {
   const data = await request(apiUrl("/direct-conversations"), {
     method: "POST",
     body: JSON.stringify({
-      peer_user_id: peer.user_id,
+      recipient_id: peer.user_id,
     }),
   });
 
-  state.selectedConversationKey = conversationKey("direct", data.scope_id);
+  // API returns request_id for pending, conversation_id once accepted
+  const scopeId = data.conversation_id || data.request_id;
+  state.selectedConversationKey = conversationKey("direct", scopeId);
   persistUi();
   refs.recipientUserId.value = "";
   showToast(
-    data.can_send
-      ? `Chat listo con @${peer.user_id}`
-      : `Solicitud enviada a @${peer.user_id}`,
+    data.status === "accepted"
+      ? `Chat listo con @${peer.display_name || peer.user_id}`
+      : `Solicitud enviada a @${peer.display_name || peer.user_id}`,
     "info"
   );
   await refreshWorkspace({ refreshSelectedMessages: true });
@@ -1497,26 +1498,30 @@ async function createGroupConversation() {
   const memberIds = parseCommaList(refs.groupMembersInput.value).filter(
     (userId) => userId !== state.user.user_id
   );
-  if (memberIds.length < 2) {
-    throw new Error("Para crear un grupo debes agregar al menos 2 usuarios.");
+  if (memberIds.length < 1) {
+    throw new Error("Para crear un grupo debes agregar al menos 1 usuario.");
   }
 
   await Promise.all(memberIds.map((userId) => lookupUser(userId)));
 
-  const group = await request(apiUrl("/groups/"), {
+  const group = await request(apiUrl("/groups"), {
     method: "POST",
-    body: JSON.stringify({
-      name,
-      description,
-      settings: {},
-      member_ids: memberIds,
-    }),
+    body: JSON.stringify({ name, description }),
   });
+
+  await Promise.all(
+    memberIds.map((userId) =>
+      request(apiUrl(`/groups/${group.group_id}/members`), {
+        method: "POST",
+        body: JSON.stringify({ user_id: userId }),
+      })
+    )
+  );
 
   refs.groupName.value = "";
   refs.groupDescription.value = "";
   refs.groupMembersInput.value = "";
-  state.selectedConversationKey = conversationKey("group", group.id);
+  state.selectedConversationKey = conversationKey("group", group.group_id);
   persistUi();
   showToast(`Grupo "${group.name}" creado`, "success");
   await refreshWorkspace({ refreshSelectedMessages: true });
@@ -1532,11 +1537,11 @@ async function fetchMessages(conversationKeyValue, options = {}) {
   const params = new URLSearchParams({
     scope_type: conversation.scope_type,
     scope_id: conversation.scope_id,
-    limit: "200",
+    size: "200",
   });
 
   const data = await request(apiUrl(`/messages?${params.toString()}`));
-  const items = Array.isArray(data.items) ? data.items.slice() : [];
+  const items = Array.isArray(data) ? data.slice() : Array.isArray(data.items) ? data.items.slice() : [];
   items.sort((left, right) => {
     const leftTime = Date.parse(left.created_at || "") || 0;
     const rightTime = Date.parse(right.created_at || "") || 0;
@@ -1577,7 +1582,7 @@ async function fetchMessages(conversationKeyValue, options = {}) {
     if (unread.length) {
       await Promise.all(
         unread.map((message) =>
-          request(apiUrl(`/messages/${message.id}/receipts`), {
+          request(apiUrl(`/messages/${message.message_id || message.id}/receipts`), {
             method: "POST",
             body: JSON.stringify({ status: "read" }),
           })
@@ -1605,9 +1610,8 @@ async function markNotificationsReadForConversation(conversation) {
   // no estoy seguro si esto es lo mas eficiente pero funciona para el monolito
   await Promise.allSettled(
     toMark.map((n) =>
-      request(apiUrl(`/notifications/${encodeURIComponent(n.id)}`), {
+      request(apiUrl(`/notifications/${encodeURIComponent(n.notification_id || n.id)}`), {
         method: "PATCH",
-        body: JSON.stringify({ is_read: true }),
       })
     )
   );
@@ -1656,7 +1660,7 @@ async function sendMessage() {
       scope_type: conversation.scope_type,
       scope_id: conversation.scope_id,
       body: body || null,
-      attachment_ids: uploadedAttachments.map((attachment) => attachment.id),
+      attachment_ids: uploadedAttachments.map((attachment) => attachment.attachment_id || attachment.id).filter(Boolean),
       participant_ids: participantIds,
     }),
   });

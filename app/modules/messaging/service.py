@@ -5,10 +5,12 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.modules.messaging.models import (
+    Attachment,
     DirectConversation,
     DirectConversationParticipant,
     DirectConversationRequest,
     Message,
+    MessageAttachment,
     MessageReceipt,
 )
 from app.modules.groups import service as groups_service
@@ -57,9 +59,10 @@ async def send_message(
     scope_type: str,
     scope_id: str,
     body: str | None,
+    attachment_ids: list[str] | None = None,
 ) -> Message:
-    if body is None:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="body required")
+    if body is None and not attachment_ids:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="body or attachment required")
 
     recipient_ids: list[str] = []
 
@@ -97,6 +100,12 @@ async def send_message(
         db, msg.message_id, scope_type, scope_id, sender_id, recipient_ids
     )
 
+    if attachment_ids:
+        from app.modules.messaging.attachments import link_to_message
+
+        for att_id in attachment_ids:
+            await link_to_message(db, msg.message_id, att_id)
+
     return msg
 
 
@@ -121,6 +130,15 @@ async def list_messages(
 async def get_message(db: AsyncSession, message_id: str) -> Message | None:
     result = await db.execute(select(Message).where(Message.message_id == message_id))
     return result.scalar_one_or_none()
+
+
+async def get_attachments_for_message(db: AsyncSession, message_id: str) -> list[Attachment]:
+    result = await db.execute(
+        select(Attachment)
+        .join(MessageAttachment, Attachment.attachment_id == MessageAttachment.attachment_id)
+        .where(MessageAttachment.message_id == message_id)
+    )
+    return list(result.scalars().all())
 
 
 # ---------------------------------------------------------------------------
@@ -234,13 +252,43 @@ async def accept_dm(
 async def list_direct_conversations(
     db: AsyncSession,
     user_id: str,
-) -> list[DirectConversation]:
+) -> list[dict]:
     result = await db.execute(
-        select(DirectConversation)
+        select(DirectConversation, DirectConversationParticipant)
         .join(
             DirectConversationParticipant,
             DirectConversation.conversation_id == DirectConversationParticipant.conversation_id,
         )
         .where(DirectConversationParticipant.user_id == user_id)
+    )
+    rows = result.all()
+    # For each conversation find the other participant
+    enriched = []
+    for conv, _ in rows:
+        peer_result = await db.execute(
+            select(DirectConversationParticipant).where(
+                DirectConversationParticipant.conversation_id == conv.conversation_id,
+                DirectConversationParticipant.user_id != user_id,
+            )
+        )
+        peer = peer_result.scalar_one_or_none()
+        enriched.append({
+            "conversation_id": conv.conversation_id,
+            "peer_user_id": peer.user_id if peer else None,
+            "created_at": conv.created_at,
+            "updated_at": conv.updated_at,
+        })
+    return enriched
+
+
+async def list_dm_requests(
+    db: AsyncSession,
+    user_id: str,
+) -> list[DirectConversationRequest]:
+    result = await db.execute(
+        select(DirectConversationRequest).where(
+            (DirectConversationRequest.requester_id == user_id)
+            | (DirectConversationRequest.recipient_id == user_id)
+        )
     )
     return list(result.scalars().all())
